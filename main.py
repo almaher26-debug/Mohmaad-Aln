@@ -369,7 +369,11 @@ _offset = None
 
 def tg_send(chat, text):
     try:
-        requests.post(API + "/sendMessage", json={"chat_id": chat, "text": text}, timeout=10)
+        r = requests.post(API + "/sendMessage", json={"chat_id": chat, "text": text}, timeout=10)
+        if r.ok:
+            print("telegram sent to", chat, flush=True)
+        else:
+            print("telegram error:", chat, r.status_code, r.text[:300], flush=True)
     except Exception as e:
         print("telegram send error:", e, flush=True)
 
@@ -406,11 +410,21 @@ def poll_commands(scanner):
             tg_send(chat, "✅ تم تشغيل سكانر الاختراقات\n"
                           f"رقم محادثتك: {chat}\n"
                           "حطه في Railway في متغير اسمه TELEGRAM_CHAT_ID عشان يبقى محفوظ بعد أي إعادة تشغيل.")
+        elif text.startswith("/test"):
+            tg_send(chat, sample_alert())
         elif text.startswith("/status"):
             state = "مفتوح ✅" if market_open_now() else "مغلق ⏸"
             tg_send(chat, f"📡 السكانر شغال\nالسوق الآن: {state}\n"
                           f"أسهم اليوم: {len(scanner._today_stocks)} من {scanner.cfg.max_stocks_per_day}\n"
                           f"الفري فلوت: {scanner.cfg.float_min/1e6:g} إلى {scanner.cfg.float_max/1e6:g} مليون")
+
+
+def sample_alert() -> str:
+    """تنبيه تجريبي بنفس شكل التنبيه الحقيقي."""
+    s = Signal(kind="breakout", symbol="TEST", level=1.00, price=1.02, tests=3, bar_vol_x=3.8,
+               inflow5=63000, change_pct=35.0, rvol=20.0, float_shares=3_000_000,
+               stop=0.94, t1=1.084, t2=1.18, strength="متوسط", score=56)
+    return "🧪 تنبيه تجريبي (مو سهم حقيقي)\n\n" + format_message(s)
 
 
 def float_lookup(sym):
@@ -438,6 +452,9 @@ def main():
     current_day = None
     last_scan = 0.0
     print("Breakout scanner bot started", flush=True)
+    broadcast("✅ بوت الاختراقات اشتغل\nيفحص السوق كل " + str(INTERVAL) + " ثانية من البري ماركت لين بعد الإغلاق.\n"
+              "الأوامر: /test تنبيه تجريبي · /status حالة البوت")
+    broadcast(sample_alert())
     if not FMP_KEY:
         print("تنبيه: ما فيه FMP_API_KEY، فالفلوت بيطلع غير متاح وما راح يتفلتر", flush=True)
 

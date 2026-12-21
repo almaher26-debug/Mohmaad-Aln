@@ -4,17 +4,20 @@
 الفكرة:
   1) قبل الجلسة يرسم مقاومة كل سهم من الشارت اليومي (قمة اختُبرت يومين أو أكثر وما قدر السهم يقفل فوقها).
   2) من افتتاح البري إلى نهاية الأفتر (4 ص - 8 م نيويورك) يراقب الأسعار.
-  3) يرسل البطاقة لما تقفل شمعة دقيقة فوق المقاومة مع حجم، وقبل ما يبتعد السعر عنها.
+  3) يرسل البطاقة لما يثبت السعر فوق المقاومة 5 دقائق متواصلة مع حجم، وقبل ما يبتعد عنها.
 
 الشروط (تتغير من متغيرات Railway بدون تعديل الكود):
-  PRICE_MIN / PRICE_MAX   السعر (0.5 إلى 6 دولار)
+  PRICE_MIN / PRICE_MAX   السعر (0.5 إلى 10 دولار)
   FLOAT_MIN / FLOAT_MAX   الفلوت (500 ألف إلى 30 مليون)
   MAX_STOCKS              أقصى عدد أسهم في اليوم (0 = بدون حد)
   MIN_RVOL                أدنى حجم نسبي مقارنة بالمعتاد لنفس الوقت من اليوم (3)
   MIN_SCORE               أدنى درجة قوة لإرسال البطاقة (55)
-  MAX_EXT                 أقصى ابتعاد عن المقاومة % (5) - بعده ما يرسل لأن الدخول متأخر
+  MAX_EXT                 أقصى ابتعاد عن المقاومة % (15) - بعده ما يرسل لأن الدخول متأخر
   MIN_DOLLAR_5M           أدنى سيولة بالدولار في آخر 5 دقائق (50 ألف)
   MIN_BUY_PCT             أدنى نسبة من هالسيولة في شموع صاعدة % (60)
+  HOLD_MIN                دقائق الثبات فوق المقاومة قبل التنبيه (5)
+  NEAR_DAYS               مقاومة قريبة = قمة آخر كم يوم، للأسهم المرتدة بعد هبوط قوي (2، و0 = إيقاف)
+  NEAR_DROP               أدنى هبوط من قمة 20 يوم عشان ينحسب ارتداد % (40)
   STOP_PCT                الوقف تحت المقاومة % (5)
   T1_PCT / T2_PCT / T3_PCT  الأهداف الثلاثة % من سعر التنبيه (15 / 30 / 50)
   FMP_API_KEY             اختياري: فلوت دقيق. بدونه يستخدم عدد الأسهم القائمة من SEC
@@ -47,14 +50,17 @@ FEED = os.getenv("ALPACA_FEED", "sip").strip() or "sip"
 @dataclass
 class Config:
     price_min: float = env_f("PRICE_MIN", 0.5)
-    price_max: float = env_f("PRICE_MAX", 6.0)
+    price_max: float = env_f("PRICE_MAX", 10.0)
     float_min: float = env_f("FLOAT_MIN", 500_000)
     float_max: float = env_f("FLOAT_MAX", 30_000_000)
     max_stocks_per_day: int = int(env_f("MAX_STOCKS", 0))   # 0 = بدون حد
     min_rvol: float = env_f("MIN_RVOL", 3)
     min_score: float = env_f("MIN_SCORE", 55)
-    max_ext_pct: float = env_f("MAX_EXT", 5)
+    max_ext_pct: float = env_f("MAX_EXT", 15)
     late_pct: float = 3.0
+    hold_min: int = int(env_f("HOLD_MIN", 5))
+    near_days: int = int(env_f("NEAR_DAYS", 2))
+    near_drop_pct: float = env_f("NEAR_DROP", 40)
     stop_pct: float = env_f("STOP_PCT", 5)
     t1_pct: float = env_f("T1_PCT", 15)        # الأهداف % من السعر وقت التنبيه
     t2_pct: float = env_f("T2_PCT", 30)
@@ -62,7 +68,6 @@ class Config:
     lookbacks: Tuple[int, ...] = (5, 10, 20)   # أيام التداول اللي نرسم منها المقاومة
     test_tol_pct: float = 2.5                  # لمسة = قمة يوم ضمن هذي المسافة من المقاومة
     min_tests: int = 2
-    max_run_pct: float = 10.0                  # لو قمة اليوم سبق وابتعدت أكثر من كذا فالاختراق قديم
     # تغطية IEX جزء بسيط من حجم السوق، فالحد أقل
     min_dollar_5m: float = env_f("MIN_DOLLAR_5M", 2_500 if FEED == "iex" else 50_000)
     min_buy_pct: float = env_f("MIN_BUY_PCT", 60)
@@ -84,6 +89,7 @@ class Bar:
 class Level:
     price: float
     tests: int
+    near: bool = False                         # قمة قريبة بعد هبوط قوي
 
 
 @dataclass
@@ -113,6 +119,7 @@ class Card:
     inflow5: float
     buy_pct: float
     late: bool = False
+    near: bool = False
 
 
 # ======================= الحسابات =======================
@@ -139,7 +146,23 @@ def find_levels(days: List[Bar], cfg: Config) -> List[Level]:
             old = out.get(lvl)
             if old is None or tests > old.tests:
                 out[lvl] = Level(lvl, tests)
+    # ارتداد بعد هبوط قوي: المقاومة القديمة بعيدة، فنستخدم قمة آخر يومين
+    if cfg.near_days > 0 and len(days) >= 10:
+        peak = max(b.h for b in days[-20:])
+        if min(b.c for b in days[-5:]) <= peak * (1 - cfg.near_drop_pct / 100):
+            lvl = max(b.h for b in days[-cfg.near_days:])
+            out.setdefault(lvl, Level(lvl, 1, near=True))
     return sorted(out.values(), key=lambda x: x.price)
+
+
+def held_above(bars: List[Bar], lvl: float, now: dt.datetime, minutes: int) -> bool:
+    """كل إقفالات الدقائق الأخيرة فوق المقاومة، وأولها بدأ قبل المدة المطلوبة."""
+    start = None
+    for b in reversed(bars):
+        if b.c <= lvl:
+            break
+        start = b.t
+    return start is not None and now - start >= dt.timedelta(minutes=minutes)
 
 
 def day_fraction(now: dt.datetime) -> float:
@@ -160,24 +183,23 @@ def breakout_score(rvol, vol_x, tests, ext_pct, above_vwap, cfg) -> int:
                  + (15 if above_vwap else 0))
 
 
-def check_breakout(w: Watch, bars: List[Bar], now: dt.datetime, cfg: Config) -> Optional[dict]:
-    """bars = شموع دقيقة مكتملة من بداية البري اليوم."""
+def check_breakout(w: Watch, bars: List[Bar], now: dt.datetime, cfg: Config,
+                   live: Optional[float] = None) -> Optional[dict]:
+    """bars = شموع دقيقة مكتملة من بداية البري اليوم (للحجم). live = آخر سعر تنفيذ (للاختراق)."""
     if not bars or not w.avg_vol:
         return None
     last = bars[-1]
     if (now - last.t).total_seconds() / 60 > cfg.max_bar_age_min + 1:
         return None
-    price = last.c
+    price = live or last.c
     if not cfg.price_min <= price <= cfg.price_max:
         return None
-    crossed = [l for l in w.levels if price > l.price]
+    crossed = [l for l in w.levels if price > l.price and held_above(bars, l.price, now, cfg.hold_min)]
     if not crossed:
         return None
-    lvl = crossed[-1]                          # أعلى مقاومة انكسرت
+    lvl = crossed[-1]                          # أعلى مقاومة انكسرت وثبت فوقها
     ext = (price / lvl.price - 1) * 100
     if ext > cfg.max_ext_pct:
-        return None
-    if max(b.h for b in bars) > lvl.price * (1 + cfg.max_run_pct / 100):
         return None
 
     day_vol = sum(b.v for b in bars)
@@ -198,7 +220,7 @@ def check_breakout(w: Watch, bars: List[Bar], now: dt.datetime, cfg: Config) -> 
     if score < cfg.min_score:
         return None
     return dict(price=price, level=lvl.price, tests=lvl.tests, rvol=rvol, vol_x=vol_x,
-                score=score, inflow5=inflow5, buy_pct=buy_pct, late=ext > cfg.late_pct)
+                score=score, inflow5=inflow5, buy_pct=buy_pct, late=ext > cfg.late_pct, near=lvl.near)
 
 
 # ======================= البطاقة =======================
@@ -230,12 +252,15 @@ def format_card(c: Card, card_no: int) -> str:
     if c.late:
         head += "\n🟠 السعر بدأ يبتعد · انتبه للدخول المتأخر"
 
+    wall = ("مقاومة قريبة: قمة الأيام الأخيرة (ارتداد بعد هبوط قوي)" if c.near
+            else f"مقاومة يومية اختُبرت {c.tests} أيام")
+
     def pct(v):
         return f"{(v / c.price - 1) * 100:+.1f}%"
     return (f"{head}\n📶 قوة الاختراق: {strength_txt(c.score)} ({c.score})\n\n"
             f"💵 السعر الآن: {p(c.price)} ({c.change_pct:+.1f}% اليوم)\n"
             f"📍 نقطة الاختراق: {p(c.level)} ({(c.price / c.level - 1) * 100:+.1f}%)\n"
-            f"🧱 مقاومة يومية اختُبرت {c.tests} أيام\n"
+            f"🧱 {wall}\n"
             f"🛑 الوقف: {p(c.stop)} ({pct(c.stop)})\n"
             f"🎯 الهدف 1: {p(c.t1)} ({pct(c.t1)} من السعر الحالي)\n"
             f"🎯 الهدف 2: {p(c.t2)} ({pct(c.t2)} من السعر الحالي)\n"
@@ -308,7 +333,7 @@ class Scanner:
         cards: List[Card] = []
         for s in hot:
             w = self.watch[s]
-            r = check_breakout(w, minute.get(s, []), now, cfg)
+            r = check_breakout(w, minute.get(s, []), now, cfg, prices[s])
             if not r or (s, r["level"]) in self.sent:
                 continue
             try:
@@ -324,7 +349,7 @@ class Scanner:
                               t2=r["price"] * (1 + cfg.t2_pct / 100),
                               t3=r["price"] * (1 + cfg.t3_pct / 100), vol_x=r["vol_x"], rvol=r["rvol"],
                               float_shares=fl[0], float_exact=fl[1], tests=r["tests"],
-                              score=r["score"], inflow5=r["inflow5"], buy_pct=r["buy_pct"], late=r["late"]))
+                              score=r["score"], inflow5=r["inflow5"], buy_pct=r["buy_pct"], late=r["late"], near=r["near"]))
 
         out = []
         for c in sorted(cards, key=lambda c: -c.score):    # الأقوى أولًا
@@ -389,7 +414,8 @@ class AlpacaProvider:
             d = self._get(f"{self.DATA}/v2/stocks/snapshots", {"symbols": ",".join(ch), "feed": self.feed})
             for s, snap in d.items():
                 snap = snap or {}
-                px = (snap.get("minuteBar") or snap.get("dailyBar") or {}).get("c")
+                px = (snap.get("latestTrade") or {}).get("p") or (
+                    snap.get("minuteBar") or snap.get("dailyBar") or {}).get("c")
                 if px:
                     out[s] = float(px)
         return out
@@ -481,7 +507,7 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 ALPACA_KEY = os.getenv("ALPACA_API_KEY", "").strip()
 ALPACA_SECRET = os.getenv("ALPACA_SECRET_KEY", "").strip()
 FMP_KEY = os.getenv("FMP_API_KEY", "").strip()
-INTERVAL = int(env_f("SCAN_INTERVAL", 30))
+INTERVAL = int(env_f("SCAN_INTERVAL", 10))
 
 API = f"https://api.telegram.org/bot{TOKEN}"
 chats = {CHAT_ID} if CHAT_ID else set()

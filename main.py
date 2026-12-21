@@ -9,15 +9,14 @@
 الشروط (تتغير من متغيرات Railway بدون تعديل الكود):
   PRICE_MIN / PRICE_MAX   السعر (0.5 إلى 6 دولار)
   FLOAT_MIN / FLOAT_MAX   الفلوت (500 ألف إلى 30 مليون)
-  MAX_STOCKS              أقصى عدد أسهم في اليوم (10)
+  MAX_STOCKS              أقصى عدد أسهم في اليوم (0 = بدون حد)
   MIN_RVOL                أدنى حجم نسبي مقارنة بالمعتاد لنفس الوقت من اليوم (3)
   MIN_SCORE               أدنى درجة قوة لإرسال البطاقة (55)
   MAX_EXT                 أقصى ابتعاد عن المقاومة % (5) - بعده ما يرسل لأن الدخول متأخر
-  MAX_DAY_DROP            هبوط حاد في يوم واحد % خلال آخر شهرين = استبعاد (20)
-  MAX_WEEK_DROP           هبوط حاد خلال 5 أيام تداول % في آخر شهرين = استبعاد (35)
   MIN_DOLLAR_5M           أدنى سيولة بالدولار في آخر 5 دقائق (50 ألف)
   MIN_BUY_PCT             أدنى نسبة من هالسيولة في شموع صاعدة % (60)
   STOP_PCT                الوقف تحت المقاومة % (5)
+  T1_PCT / T2_PCT / T3_PCT  الأهداف الثلاثة % من سعر التنبيه (15 / 30 / 50)
   FMP_API_KEY             اختياري: فلوت دقيق. بدونه يستخدم عدد الأسهم القائمة من SEC
 """
 
@@ -51,14 +50,15 @@ class Config:
     price_max: float = env_f("PRICE_MAX", 6.0)
     float_min: float = env_f("FLOAT_MIN", 500_000)
     float_max: float = env_f("FLOAT_MAX", 30_000_000)
-    max_stocks_per_day: int = int(env_f("MAX_STOCKS", 10))
+    max_stocks_per_day: int = int(env_f("MAX_STOCKS", 0))   # 0 = بدون حد
     min_rvol: float = env_f("MIN_RVOL", 3)
     min_score: float = env_f("MIN_SCORE", 55)
     max_ext_pct: float = env_f("MAX_EXT", 5)
     late_pct: float = 3.0
     stop_pct: float = env_f("STOP_PCT", 5)
-    t1_r: float = 1.5
-    t2_r: float = 3.0
+    t1_pct: float = env_f("T1_PCT", 15)        # الأهداف % من السعر وقت التنبيه
+    t2_pct: float = env_f("T2_PCT", 30)
+    t3_pct: float = env_f("T3_PCT", 50)
     lookbacks: Tuple[int, ...] = (5, 10, 20)   # أيام التداول اللي نرسم منها المقاومة
     test_tol_pct: float = 2.5                  # لمسة = قمة يوم ضمن هذي المسافة من المقاومة
     min_tests: int = 2
@@ -66,9 +66,6 @@ class Config:
     # تغطية IEX جزء بسيط من حجم السوق، فالحد أقل
     min_dollar_5m: float = env_f("MIN_DOLLAR_5M", 2_500 if FEED == "iex" else 50_000)
     min_buy_pct: float = env_f("MIN_BUY_PCT", 60)
-    drop_days: int = 42                        # شهرين تداول تقريبًا
-    max_day_drop: float = env_f("MAX_DAY_DROP", 20)
-    max_week_drop: float = env_f("MAX_WEEK_DROP", 35)
     base_pct: float = 15.0                     # التجميع: آخر 3 إقفالات ضمن هذي المسافة تحت المقاومة
     max_bar_age_min: float = 3.0
 
@@ -106,6 +103,7 @@ class Card:
     stop: float
     t1: float
     t2: float
+    t3: float
     vol_x: float
     rvol: float
     float_shares: float
@@ -118,20 +116,6 @@ class Card:
 
 
 # ======================= الحسابات =======================
-def had_sharp_drop(days: List[Bar], cfg: Config) -> bool:
-    """هبوط حاد في آخر شهرين. سهم بدون تاريخ كافي ينحسب مرفوض لأنه ما ينتأكد منه."""
-    if len(days) < cfg.drop_days - 4:
-        return True
-    w = days[-cfg.drop_days:]
-    for i in range(1, len(w)):
-        if w[i].c <= w[i - 1].c * (1 - cfg.max_day_drop / 100):
-            return True
-        peak = max(b.c for b in w[max(0, i - 5):i])
-        if w[i].c <= peak * (1 - cfg.max_week_drop / 100):
-            return True
-    return False
-
-
 def find_levels(days: List[Bar], cfg: Config) -> List[Level]:
     """مقاومات يومية من الأيام السابقة فقط (بدون شمعة اليوم)."""
     out: Dict[float, Level] = {}
@@ -255,6 +239,7 @@ def format_card(c: Card, card_no: int) -> str:
             f"🛑 الوقف: {p(c.stop)} ({pct(c.stop)})\n"
             f"🎯 الهدف 1: {p(c.t1)} ({pct(c.t1)} من السعر الحالي)\n"
             f"🎯 الهدف 2: {p(c.t2)} ({pct(c.t2)} من السعر الحالي)\n"
+            f"🎯 الهدف 3: {p(c.t3)} ({pct(c.t3)} من السعر الحالي)\n"
             f"📊 الحجم {x_txt(c.vol_x)} المعتاد · RVOL {x_txt(c.rvol)}\n"
             f"💰 سيولة ${c.inflow5/1000:.0f}K آخر 5 د · {c.buy_pct:.0f}% منها في شموع صاعدة\n"
             f"🧮 الفلوت {float_txt(c.float_shares, c.float_exact)}\n"
@@ -289,18 +274,17 @@ class Scanner:
         # هامش بسيط: المقاومة ممكن تكون فوق السعر الحالي
         pool = [s for s, px in prices.items() if cfg.price_min * 0.7 <= px <= cfg.price_max]
         watch = {}
-        dropped = 0
         for s, days in self.provider.get_daily_bars(pool).items():
-            if had_sharp_drop(days, cfg):
-                dropped += 1
-                continue
             levels = [l for l in find_levels(days, cfg) if cfg.price_min <= l.price <= cfg.price_max]
             vols = [b.v for b in days[-20:]]
             if levels and sum(vols):
                 watch[s] = Watch(s, levels, days[-1].c, sum(vols) / len(vols))
         self.watch, self.ready = watch, True
         print(f"watchlist ready: {len(symbols)} symbols, {len(pool)} in price range, "
-              f"{dropped} removed (sharp drop / short history), {len(watch)} with resistance", flush=True)
+              f"{len(watch)} with resistance", flush=True)
+
+    def is_full(self):
+        return 0 < self.cfg.max_stocks_per_day <= len(self.today_stocks)
 
     def _float(self, s):
         if s not in self.float_cache:
@@ -310,7 +294,7 @@ class Scanner:
     def scan(self, now=None) -> List[str]:
         cfg = self.cfg
         now = now or dt.datetime.now(ET)
-        full = len(self.today_stocks) >= cfg.max_stocks_per_day
+        full = self.is_full()
         syms = [s for s in self.watch if not full or s in self.today_stocks]
         if not syms:
             return []
@@ -335,17 +319,17 @@ class Scanner:
             if fl is None or not cfg.float_min <= fl[0] <= cfg.float_max:
                 continue
             stop = r["level"] * (1 - cfg.stop_pct / 100)
-            risk = r["price"] - stop
             cards.append(Card(symbol=s, price=r["price"], change_pct=(r["price"] / w.prev_close - 1) * 100,
-                              level=r["level"], stop=stop, t1=r["price"] + risk * cfg.t1_r,
-                              t2=r["price"] + risk * cfg.t2_r, vol_x=r["vol_x"], rvol=r["rvol"],
+                              level=r["level"], stop=stop, t1=r["price"] * (1 + cfg.t1_pct / 100),
+                              t2=r["price"] * (1 + cfg.t2_pct / 100),
+                              t3=r["price"] * (1 + cfg.t3_pct / 100), vol_x=r["vol_x"], rvol=r["rvol"],
                               float_shares=fl[0], float_exact=fl[1], tests=r["tests"],
                               score=r["score"], inflow5=r["inflow5"], buy_pct=r["buy_pct"], late=r["late"]))
 
         out = []
         for c in sorted(cards, key=lambda c: -c.score):    # الأقوى أولًا
             if c.symbol not in self.today_stocks:
-                if len(self.today_stocks) >= cfg.max_stocks_per_day:
+                if self.is_full():
                     continue
                 self.today_stocks.add(c.symbol)
             self.sent.add((c.symbol, c.level))
@@ -515,6 +499,10 @@ def tg_send(chat, text):
         print("telegram send error:", type(e).__name__, flush=True)
 
 
+def limit_txt(cfg):
+    return f"{cfg.max_stocks_per_day} أسهم باليوم" if cfg.max_stocks_per_day > 0 else "عدد الأسهم بدون حد"
+
+
 def broadcast(text):
     for c in list(chats):
         tg_send(c, text)
@@ -527,7 +515,7 @@ def market_open_now(now=None):
 
 
 def sample_card():
-    c = Card(symbol="TEST", price=0.79, change_pct=11, level=0.775, stop=0.7363, t1=0.8706, t2=0.9512,
+    c = Card(symbol="TEST", price=0.79, change_pct=11, level=0.775, stop=0.7363, t1=0.9085, t2=1.027, t3=1.185,
              vol_x=12.4, rvol=6.8, float_shares=2_640_000, float_exact=True, tests=3, score=84, inflow5=186_000, buy_pct=78)
     return "🧪 بطاقة تجريبية (مو سهم حقيقي)\n\n" + format_card(c, 1)
 
@@ -555,7 +543,7 @@ def poll_commands(scanner):
             c = scanner.cfg
             tg_send(chat, f"📡 البوت شغال · السوق {'مفتوح ✅' if market_open_now() else 'مغلق ⏸'}\n"
                           f"أسهم تحت المراقبة: {len(scanner.watch) if scanner.ready else 'لم تجهز بعد'}\n"
-                          f"بطاقات اليوم: {scanner.card_no} · أسهم اليوم: {len(scanner.today_stocks)} من {c.max_stocks_per_day}\n"
+                          f"بطاقات اليوم: {scanner.card_no} · أسهم اليوم: {len(scanner.today_stocks)} · {limit_txt(c)}\n"
                           f"السعر: ${c.price_min:g} إلى ${c.price_max:g} · الفلوت: {c.float_min/1e6:g} إلى {c.float_max/1e6:g} مليون\n"
                           f"أدنى RVOL: {c.min_rvol:g}× · أدنى درجة: {c.min_score:g}\n"
                           f"مصدر الفلوت: {'FMP' if FMP_KEY else 'SEC (الأسهم القائمة)'}")
@@ -574,7 +562,7 @@ def main():
     print("Breakout Q bot started (daily resistance), feed:", FEED, flush=True)
     broadcast("✅ بوت اختراق كيو اشتغل · سكنر المقاومة اليومية\n"
               f"السعر ${c.price_min:g}-${c.price_max:g} · الفلوت {c.float_min/1e6:g}-{c.float_max/1e6:g} مليون · "
-              f"{c.max_stocks_per_day} أسهم باليوم\n"
+              f"{limit_txt(c)}\n"
               "الأوامر: /test بطاقة تجريبية · /status حالة البوت")
 
     current_day, next_try, warned = None, 0.0, False

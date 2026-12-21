@@ -18,8 +18,15 @@
   HOLD_MIN                دقائق الثبات فوق المقاومة قبل التنبيه (5)
   NEAR_DAYS               مقاومة قريبة = قمة آخر كم يوم، للأسهم المرتدة بعد هبوط قوي (2، و0 = إيقاف)
   NEAR_DROP               أدنى هبوط من قمة 20 يوم عشان ينحسب ارتداد % (40)
-  STOP_PCT                الوقف تحت المقاومة % (5)
+  STOP_PCT                الوقف تحت المقاومة % (7) - للقسمين
   T1_PCT / T2_PCT / T3_PCT  الأهداف الثلاثة % من سعر التنبيه (15 / 30 / 50)
+
+القسم الثاني 📌 ثبات فوق قمة أمس: السهم يثبت فوق قمة اليوم السابق 20 دقيقة متواصلة
+  HOLD2                   1 = شغال، 0 = مطفي
+  HOLD2_MIN               دقائق الثبات (20)
+  HOLD2_FLOAT_MIN / HOLD2_FLOAT_MAX   الفلوت (مليون إلى 30 مليون)
+  الباقي مشترك مع القسم الأول: السعر، MIN_RVOL، MIN_DOLLAR_5M، MAX_EXT، الوقف، والأهداف
+
   FMP_API_KEY             اختياري: فلوت دقيق. بدونه يستخدم عدد الأسهم القائمة من SEC
 """
 
@@ -61,7 +68,7 @@ class Config:
     hold_min: int = int(env_f("HOLD_MIN", 5))
     near_days: int = int(env_f("NEAR_DAYS", 2))
     near_drop_pct: float = env_f("NEAR_DROP", 40)
-    stop_pct: float = env_f("STOP_PCT", 5)
+    stop_pct: float = env_f("STOP_PCT", 7)
     t1_pct: float = env_f("T1_PCT", 15)        # الأهداف % من السعر وقت التنبيه
     t2_pct: float = env_f("T2_PCT", 30)
     t3_pct: float = env_f("T3_PCT", 50)
@@ -73,6 +80,12 @@ class Config:
     min_buy_pct: float = env_f("MIN_BUY_PCT", 60)
     base_pct: float = 15.0                     # التجميع: آخر 3 إقفالات ضمن هذي المسافة تحت المقاومة
     max_bar_age_min: float = 3.0
+    # القسم الثاني: ثبات فوق قمة أمس
+    hold2_on: bool = os.getenv("HOLD2", "1").strip() != "0"
+    hold2_min: int = int(env_f("HOLD2_MIN", 20))
+    hold2_float_min: float = env_f("HOLD2_FLOAT_MIN", 1_000_000)
+    hold2_float_max: float = env_f("HOLD2_FLOAT_MAX", 30_000_000)
+    hold2_every_sec: int = 60                  # يفحص كل دقيقة (الأسهم فوق قمة أمس كثيرة)
 
 
 @dataclass
@@ -223,6 +236,19 @@ def check_breakout(w: Watch, bars: List[Bar], now: dt.datetime, cfg: Config,
                 score=score, inflow5=inflow5, buy_pct=buy_pct, late=ext > cfg.late_pct, near=lvl.near)
 
 
+def check_hold(w: Watch, bars: List[Bar], now: dt.datetime, cfg: Config, live: float) -> bool:
+    """ثابت فوق قمة أمس (w.levels[0]) كل المدة، والتداول مستمر وفيه سيولة. bars = شموع دقيقة مكتملة."""
+    lvl = w.levels[0].price
+    if not bars or live <= lvl or (now - bars[-1].t).total_seconds() / 60 > cfg.max_bar_age_min + 1:
+        return False
+    if not held_above(bars, lvl, now, cfg.hold2_min):
+        return False
+    window = [b for b in bars if now - b.t <= dt.timedelta(minutes=cfg.hold2_min + 1)]
+    if len(window) < cfg.hold2_min / 2:        # شموع قليلة = تداول متقطع، ما ينحسب ثبات
+        return False
+    return sum(b.v * b.c for b in bars if (now - b.t).total_seconds() <= 6 * 60) >= cfg.min_dollar_5m
+
+
 # ======================= البطاقة =======================
 def strength_txt(score):
     if score >= 85:
@@ -271,6 +297,21 @@ def format_card(c: Card, card_no: int) -> str:
             f"🔁 البطاقة رقم {card_no} اليوم\n🕒 {t}")
 
 
+def format_hold_card(sym, price, change_pct, level, cfg: Config, card_no: int) -> str:
+    """بطاقة القسم الثاني: السعر والاختراق والوقف والأهداف بس."""
+    now = dt.datetime.now(KSA)
+    t = now.strftime("%I:%M").lstrip("0") + (" م" if now.hour >= 12 else " ص")
+    stop = level * (1 - cfg.stop_pct / 100)
+    goals = "\n".join(f"🎯 الهدف {i}: {p(price * (1 + g / 100))} ({g:+.0f}%)"
+                      for i, g in enumerate((cfg.t1_pct, cfg.t2_pct, cfg.t3_pct), 1))
+    return (f"📌 ثبات فوق قمة أمس · {sym}\n\n"
+            f"💵 السعر الآن: {p(price)} ({change_pct:+.1f}% اليوم)\n"
+            f"📍 نقطة الاختراق: {p(level)}\n"
+            f"🛑 الوقف: {p(stop)} ({(stop / price - 1) * 100:+.1f}%)\n"
+            f"{goals}\n"
+            f"🔁 البطاقة رقم {card_no} اليوم\n🕒 {t}")
+
+
 # ======================= السكانر =======================
 @dataclass
 class Scanner:
@@ -283,6 +324,9 @@ class Scanner:
     today_stocks: set = field(default_factory=set)
     card_no: int = 0
     float_cache: Dict[str, Optional[tuple]] = field(default_factory=dict)
+    pdh: Dict[str, Watch] = field(default_factory=dict)      # القسم الثاني: السهم وقمة أمس
+    hold_sent: set = field(default_factory=set)
+    hold_next: float = 0.0
 
     def reset_day(self):
         self.watch = {}
@@ -291,6 +335,9 @@ class Scanner:
         self.today_stocks.clear()
         self.float_cache.clear()
         self.card_no = 0
+        self.pdh = {}
+        self.hold_sent.clear()
+        self.hold_next = 0.0
 
     def build_watchlist(self):
         cfg = self.cfg
@@ -298,15 +345,21 @@ class Scanner:
         prices = self.provider.get_prices(symbols)
         # هامش بسيط: المقاومة ممكن تكون فوق السعر الحالي
         pool = [s for s, px in prices.items() if cfg.price_min * 0.7 <= px <= cfg.price_max]
-        watch = {}
-        for s, days in self.provider.get_daily_bars(pool).items():
+        watch, pdh = {}, {}
+        daily = self.provider.get_daily_bars(pool)
+        last_day = max((d[-1].t.date() for d in daily.values() if d and d[-1].t), default=None)
+        for s, days in daily.items():
+            v20 = [b.v for b in days[-20:]]
+            # آخر شمعة لازم تكون آخر يوم تداول، وإلا القمة مو قمة أمس
+            if cfg.hold2_on and sum(v20) and (not days[-1].t or days[-1].t.date() == last_day):
+                pdh[s] = Watch(s, [Level(days[-1].h, 1)], days[-1].c, sum(v20) / len(v20))
             levels = [l for l in find_levels(days, cfg) if cfg.price_min <= l.price <= cfg.price_max]
             vols = [b.v for b in days[-20:]]
             if levels and sum(vols):
                 watch[s] = Watch(s, levels, days[-1].c, sum(vols) / len(vols))
-        self.watch, self.ready = watch, True
+        self.watch, self.pdh, self.ready = watch, pdh, True
         print(f"watchlist ready: {len(symbols)} symbols, {len(pool)} in price range, "
-              f"{len(watch)} with resistance", flush=True)
+              f"{len(watch)} with resistance, {len(pdh)} with previous-day high", flush=True)
 
     def is_full(self):
         return 0 < self.cfg.max_stocks_per_day <= len(self.today_stocks)
@@ -360,6 +413,54 @@ class Scanner:
             self.sent.add((c.symbol, c.level))
             self.card_no += 1
             out.append(format_card(c, self.card_no))
+        return out
+
+    def scan_hold(self, now=None) -> List[str]:
+        """القسم الثاني: ثبات فوق قمة أمس. بطاقة وحدة لكل سهم باليوم."""
+        cfg = self.cfg
+        if not cfg.hold2_on or time.time() < self.hold_next:
+            return []
+        self.hold_next = time.time() + cfg.hold2_every_sec
+        now = now or dt.datetime.now(ET)
+        full = self.is_full()
+        syms = [s for s in self.pdh if s not in self.hold_sent and (not full or s in self.today_stocks)]
+        if not syms:
+            return []
+        prices = self.provider.get_prices(syms)
+        hot = [s for s in syms if s in prices and cfg.price_min <= prices[s] <= cfg.price_max
+               and 0 < prices[s] / self.pdh[s].levels[0].price - 1 <= cfg.max_ext_pct / 100]
+        if not hot:
+            return []
+        # أول شي آخر نص ساعة بس (خفيف)، وبعدها شموع اليوم كامل للي ثبت
+        recent = self.provider.get_minute_bars(hot, now, now - dt.timedelta(minutes=cfg.hold2_min + 10))
+        held = [s for s in hot if check_hold(self.pdh[s], recent.get(s, []), now, cfg, prices[s])]
+        if not held:
+            return []
+        minute = self.provider.get_minute_bars(held, now)
+        found = []
+        for s in held:
+            w = self.pdh[s]
+            rvol = sum(b.v for b in minute.get(s, [])) / (w.avg_vol * day_fraction(now))
+            if rvol < cfg.min_rvol:
+                continue
+            try:
+                fl = self._float(s)
+            except Exception as e:
+                print("float error:", s, type(e).__name__, flush=True)
+                continue
+            if fl and cfg.hold2_float_min <= fl[0] <= cfg.hold2_float_max:
+                found.append((rvol, s))
+        out = []
+        for _, s in sorted(found, reverse=True):       # الأعلى حجم نسبي أولًا
+            if s not in self.today_stocks:
+                if self.is_full():
+                    continue
+                self.today_stocks.add(s)
+            self.hold_sent.add(s)
+            self.card_no += 1
+            w = self.pdh[s]
+            out.append(format_hold_card(s, prices[s], (prices[s] / w.prev_close - 1) * 100,
+                                        w.levels[0].price, cfg, self.card_no))
         return out
 
 
@@ -439,11 +540,11 @@ class AlpacaProvider:
         raw = self._bars(symbols, timeframe="1Day", adjustment="split",
                          start=(today - dt.timedelta(days=75)).isoformat(),
                          end=(today - dt.timedelta(days=1)).isoformat())
-        return {s: [Bar(b["o"], b["h"], b["l"], b["c"], b["v"]) for b in rows if b["t"][:10] < today.isoformat()]
+        return {s: [Bar(b["o"], b["h"], b["l"], b["c"], b["v"], _ts(b["t"])) for b in rows if b["t"][:10] < today.isoformat()]
                 for s, rows in raw.items()}
 
-    def get_minute_bars(self, symbols, now) -> Dict[str, List[Bar]]:
-        start = now.replace(hour=4, minute=0, second=0, microsecond=0)
+    def get_minute_bars(self, symbols, now, start=None) -> Dict[str, List[Bar]]:
+        start = start or now.replace(hour=4, minute=0, second=0, microsecond=0)
         raw = self._bars(symbols, timeframe="1Min", adjustment="raw", start=start.isoformat())
         out = {}
         for s, rows in raw.items():
@@ -541,9 +642,13 @@ def market_open_now(now=None):
 
 
 def sample_card():
-    c = Card(symbol="TEST", price=0.79, change_pct=11, level=0.775, stop=0.7363, t1=0.9085, t2=1.027, t3=1.185,
+    c = Card(symbol="TEST", price=0.79, change_pct=11, level=0.775, stop=0.7208, t1=0.9085, t2=1.027, t3=1.185,
              vol_x=12.4, rvol=6.8, float_shares=2_640_000, float_exact=True, tests=3, score=84, inflow5=186_000, buy_pct=78)
     return "🧪 بطاقة تجريبية (مو سهم حقيقي)\n\n" + format_card(c, 1)
+
+
+def sample_hold_card(cfg):
+    return "🧪 بطاقة تجريبية (مو سهم حقيقي)\n\n" + format_hold_card("TEST", 2.10, 14.0, 2.00, cfg, 2)
 
 
 def poll_commands(scanner):
@@ -565,10 +670,13 @@ def poll_commands(scanner):
             tg_send(chat, f"✅ تم تشغيل بوت اختراق كيو\nرقم المحادثة: {chat}")
         elif text.startswith("/test"):
             tg_send(chat, sample_card())
+            if scanner.cfg.hold2_on:
+                tg_send(chat, sample_hold_card(scanner.cfg))
         elif text.startswith("/status"):
             c = scanner.cfg
             tg_send(chat, f"📡 البوت شغال · السوق {'مفتوح ✅' if market_open_now() else 'مغلق ⏸'}\n"
                           f"أسهم تحت المراقبة: {len(scanner.watch) if scanner.ready else 'لم تجهز بعد'}\n"
+                          f"📌 ثبات فوق قمة أمس: {f'شغال ({c.hold2_min} دقيقة)' if c.hold2_on else 'مطفي'}\n"
                           f"بطاقات اليوم: {scanner.card_no} · أسهم اليوم: {len(scanner.today_stocks)} · {limit_txt(c)}\n"
                           f"السعر: ${c.price_min:g} إلى ${c.price_max:g} · الفلوت: {c.float_min/1e6:g} إلى {c.float_max/1e6:g} مليون\n"
                           f"أدنى RVOL: {c.min_rvol:g}× · أدنى درجة: {c.min_score:g}\n"
@@ -587,6 +695,7 @@ def main():
     c = scanner.cfg
     print("Breakout Q bot started (daily resistance), feed:", FEED, flush=True)
     broadcast("✅ بوت اختراق كيو اشتغل · سكنر المقاومة اليومية\n"
+              + (f"📌 القسم الثاني: ثبات {c.hold2_min} دقيقة فوق قمة أمس\n" if c.hold2_on else "") +
               f"السعر ${c.price_min:g}-${c.price_max:g} · الفلوت {c.float_min/1e6:g}-{c.float_max/1e6:g} مليون · "
               f"{limit_txt(c)}\n"
               "الأوامر: /test بطاقة تجريبية · /status حالة البوت")
@@ -604,6 +713,8 @@ def main():
                 if not scanner.ready:
                     scanner.build_watchlist()
                 for msg in scanner.scan():
+                    broadcast(msg)
+                for msg in scanner.scan_hold():
                     broadcast(msg)
             except Exception as e:
                 print("scan error:", e, flush=True)
